@@ -205,26 +205,22 @@ class Admin_API_Settings extends Admin_API {
 			return self::return_response( array( 'error' => 'Invalid data format' ) );
 		}
 
-		if ( ! empty( $data['prefix_suffix_rules'] ) && is_array( $data['prefix_suffix_rules'] ) ) {
-			foreach ( $data['prefix_suffix_rules'] as &$rule ) {
-				if ( ! isset( $rule['custom_counter'] ) ) {
-					$rule['custom_counter'] = 1;
-				}
-			}
-			unset( $rule );
+		$sanitized = self::sanitize_settings( $data );
+		if ( is_wp_error( $sanitized ) ) {
+			return self::return_response( array( 'error' => $sanitized->get_error_message() ) );
 		}
 
 		$existing       = get_option( 'con_general_settings', array() );
 		$existing_rules = isset( $existing['prefix_suffix_rules'] ) ? $existing['prefix_suffix_rules'] : array();
-		$incoming_rules = array_key_exists( 'prefix_suffix_rules', $data ) ? $data['prefix_suffix_rules'] : null;
+		$incoming_rules = array_key_exists( 'prefix_suffix_rules', $sanitized ) ? $sanitized['prefix_suffix_rules'] : null;
 		$rules_changed  = null !== $incoming_rules && $incoming_rules !== $existing_rules;
 
 		$existing_settings_to_apply = isset( $existing['settings_to_apply'] ) ? $existing['settings_to_apply'] : '';
-		$incoming_settings_to_apply = array_key_exists( 'settings_to_apply', $data ) ? $data['settings_to_apply'] : $existing_settings_to_apply;
+		$incoming_settings_to_apply = array_key_exists( 'settings_to_apply', $sanitized ) ? $sanitized['settings_to_apply'] : $existing_settings_to_apply;
 		$existing_from_order_id     = isset( $existing['settings_to_apply_from_order_id'] ) ? $existing['settings_to_apply_from_order_id'] : '';
-		$incoming_from_order_id     = array_key_exists( 'settings_to_apply_from_order_id', $data ) ? $data['settings_to_apply_from_order_id'] : $existing_from_order_id;
+		$incoming_from_order_id     = array_key_exists( 'settings_to_apply_from_order_id', $sanitized ) ? $sanitized['settings_to_apply_from_order_id'] : $existing_from_order_id;
 		$existing_from_date         = isset( $existing['settings_to_apply_from_date'] ) ? $existing['settings_to_apply_from_date'] : '';
-		$incoming_from_date         = array_key_exists( 'settings_to_apply_from_date', $data ) ? $data['settings_to_apply_from_date'] : $existing_from_date;
+		$incoming_from_date         = array_key_exists( 'settings_to_apply_from_date', $sanitized ) ? $sanitized['settings_to_apply_from_date'] : $existing_from_date;
 
 		$apply_settings_changed = (
 			$incoming_settings_to_apply !== $existing_settings_to_apply ||
@@ -232,7 +228,7 @@ class Admin_API_Settings extends Admin_API {
 			$incoming_from_date !== $existing_from_date
 		);
 
-		update_option( 'con_general_settings', array_merge( $existing, $data ) );
+		update_option( 'con_general_settings', array_merge( $existing, $sanitized ) );
 
 		$should_trigger_batch = $rules_changed || (
 			$apply_settings_changed && in_array( $incoming_settings_to_apply, array( 'order_id', 'date', 'all_orders' ), true )
@@ -242,13 +238,104 @@ class Admin_API_Settings extends Admin_API {
 			do_action( 'con_prefix_suffix_rules_updated', null !== $incoming_rules ? $incoming_rules : $existing_rules, $existing_rules );
 		}
 
-		self::handle_weekly_reset_scheduling( $existing, $data );
+		self::handle_weekly_reset_scheduling( $existing, $sanitized );
 
 		$response = array(
 			'message' => 'The rule was successfully updated.',
 		);
 
 		return self::return_response( $response );
+	}
+
+	/**
+	 * Validates and sanitizes incoming settings data against a strict whitelist.
+	 *
+	 * Only keys present in the whitelist are accepted. Each value is coerced/validated
+	 * to its declared type. Arbitrary keys from the request body are discarded.
+	 *
+	 * @param array $data Raw decoded JSON from the request body.
+	 * @return array|WP_Error Sanitized settings array, or WP_Error on invalid input.
+	 */
+	private static function sanitize_settings( $data ) {
+		// Whitelist: key => expected type.
+		$allowed = array(
+			'enabled'                         => 'bool',
+			'counter_type'                    => 'string',
+			'counter'                         => 'posint',
+			'counter_reset_enabled'           => 'string',
+			'day_of_counter_reset_weekly'     => 'string',
+			'counter_reset_counter_value'     => 'posint',
+			'min_width'                       => 'nonneg_int',
+			'settings_to_apply'               => 'string',
+			'settings_to_apply_from_order_id' => 'string',
+			'settings_to_apply_from_date'     => 'string',
+			'order_tracking_enabled'          => 'bool',
+			'manual_enabled'                  => 'bool',
+			'hide_menu_for_roles'             => 'array',
+			'hide_tab_for_roles'              => 'array',
+			'custom_order_numbers_template'   => 'string',
+			'prefix_suffix_rules'             => 'array',
+			'enable_prefix_suffix'            => 'bool',
+			'include_character_enabled'       => 'bool',
+		);
+
+		$sanitized = array();
+
+		foreach ( $allowed as $key => $type ) {
+			if ( ! array_key_exists( $key, $data ) ) {
+				continue;
+			}
+
+			$value = $data[ $key ];
+
+			switch ( $type ) {
+				case 'bool':
+					$sanitized[ $key ] = (bool) $value;
+					break;
+
+				case 'posint':
+					$v = (int) $value;
+					if ( $v < 1 ) {
+						return new \WP_Error(
+							'invalid_value',
+							/* translators: %s: setting key name */
+							sprintf( esc_html__( 'Invalid value for %s: must be a positive integer (>= 1).', 'custom-order-numbers-for-woocommerce' ), $key )
+						);
+					}
+					$sanitized[ $key ] = $v;
+					break;
+
+				case 'nonneg_int':
+					$sanitized[ $key ] = max( 0, (int) $value );
+					break;
+
+				case 'string':
+					$sanitized[ $key ] = sanitize_text_field( wp_unslash( (string) $value ) );
+					break;
+
+				case 'array':
+					$sanitized[ $key ] = is_array( $value ) ? $value : array();
+					break;
+			}
+		}
+
+		// Sanitize prefix/suffix strings inside rules and ensure custom_counter is set.
+		if ( isset( $sanitized['prefix_suffix_rules'] ) && is_array( $sanitized['prefix_suffix_rules'] ) ) {
+			foreach ( $sanitized['prefix_suffix_rules'] as &$rule ) {
+				if ( isset( $rule['prefix'] ) ) {
+					$rule['prefix'] = sanitize_text_field( wp_unslash( (string) $rule['prefix'] ) );
+				}
+				if ( isset( $rule['suffix'] ) ) {
+					$rule['suffix'] = sanitize_text_field( wp_unslash( (string) $rule['suffix'] ) );
+				}
+				if ( ! isset( $rule['custom_counter'] ) ) {
+					$rule['custom_counter'] = 1;
+				}
+			}
+			unset( $rule );
+		}
+
+		return $sanitized;
 	}
 
 	/**

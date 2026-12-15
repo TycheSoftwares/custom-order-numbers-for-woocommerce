@@ -203,6 +203,11 @@ if ( ! class_exists( 'Tyche\CON\Tyche_Plugin_Deactivation' ) ) {
 				wp_send_json_error( 0 );
 			}
 
+			if ( ! current_user_can( 'activate_plugins' ) ) {
+				wp_send_json_error( 0 );
+				exit;
+			}
+
 			$reason_id = isset( $_POST['reason_id'] ) ? sanitize_text_field( wp_unslash( $_POST['reason_id'] ) ) : '';
 			if ( 0 === (int) $reason_id ) {
 				wp_send_json_error( 0 );
